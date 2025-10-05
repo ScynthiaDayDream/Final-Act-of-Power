@@ -1,0 +1,662 @@
+import random
+import math
+import sys
+import pygame
+from pygame.math import Vector2
+SCREEN_WIDTH = 1024
+SCREEN_HEIGHT = 640
+FPS = 60
+TILE_SIZE = 45
+MAP_TILES_X = 50
+MAP_TILES_Y = 35
+WORLD_WIDTH = MAP_TILES_X * TILE_SIZE
+WORLD_HEIGHT = MAP_TILES_Y * TILE_SIZE
+
+PLAYER_SPEED = 300.0
+BULLET_SPEED = 800.0
+MELEE_RANGE = 70
+MELEE_COOLDOWN = 0.35
+SHOOT_COOLDOWN = 0.25
+
+SPAWN_INTERVAL = 2.0
+WAVE_LENGTH = 25.0
+
+WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+DARK_GREY = (30, 30, 30)
+LIGHT_GREY = (180, 180, 180)
+GREEN = (80, 200, 120)
+RED = (200, 60, 60)
+YELLOW = (240, 220, 60)
+BLUE = (80, 140, 220) 
+def clamp(n, a, b):
+    return max(a, min(n, b))
+
+def draw_text(surf, text, size, x, y, color=WHITE, center=False):
+    font = pygame.font.SysFont(None, size)
+    r = font.render(text, True, color)
+    if center:
+        rect = r.get_rect(center=(x, y))
+        surf.blit(r, rect)
+    else:
+        surf.blit(r, (x, y))
+# CAMERA
+class Camera:
+    def __init__(self, world_w, world_h, screen_w, screen_h):
+        self.world_w = world_w
+        self.world_h = world_h
+        self.screen_w = screen_w
+        self.screen_h = screen_h
+        self.rect = pygame.Rect(0, 0, screen_w, screen_h)
+
+    def update(self, target_rect: pygame.Rect):
+        x = target_rect.centerx - self.screen_w // 2
+        y = target_rect.centery - self.screen_h // 2
+        x = clamp(x, 0, self.world_w - self.screen_w)
+        y = clamp(y, 0, self.world_h - self.screen_h)
+        self.rect.topleft = (x, y)
+
+    def apply(self, entity_rect: pygame.Rect):
+        return entity_rect.move(-self.rect.left, -self.rect.top)
+
+    def world_to_screen(self, world_pos: Vector2) -> Vector2:
+        return Vector2(world_pos.x - self.rect.left, world_pos.y - self.rect.top)
+
+    def screen_to_world(self, screen_pos: Vector2) -> Vector2:
+        return Vector2(screen_pos.x + self.rect.left, screen_pos.y + self.rect.top)
+
+# SPRITES
+class Wall(pygame.sprite.Sprite):
+    def __init__(self, x, y, w=TILE_SIZE, h=TILE_SIZE, corrupted=False):
+        super().__init__()
+        self.image = pygame.Surface((w, h))
+        if corrupted:
+            self.image.fill((45, 10, 10))
+            pygame.draw.rect(self.image, (90, 20, 20), self.image.get_rect(), 2)
+            for _ in range(3):
+                sx = random.randint(4, w - 6)
+                sy = random.randint(4, h - 6)
+                pygame.draw.line(self.image, (140, 40, 40),
+                                 (sx, sy),
+                                 (sx + random.randint(-6, 6), sy + random.randint(-8, 8)), 2)
+        else:
+            self.image.fill(DARK_GREY)
+            pygame.draw.rect(self.image, LIGHT_GREY, self.image.get_rect(), 2)
+        self.rect = self.image.get_rect(topleft=(x, y))
+
+class Bullet(pygame.sprite.Sprite):
+    def __init__(self, pos, direction, speed, owner, damage=25, color=YELLOW):
+        super().__init__()
+        self.owner = owner
+        self.pos = Vector2(pos)
+        self.dir = Vector2(direction).normalize()
+        self.speed = speed
+        self.damage = damage
+        self.image = pygame.Surface((8, 8), pygame.SRCALPHA)
+        pygame.draw.circle(self.image, color, (4, 4), 4)
+        self.rect = self.image.get_rect(center=self.pos)
+
+    def update(self, dt, walls_group, *args):
+        self.pos += self.dir * self.speed * dt
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+        if (self.rect.left < 0 or self.rect.right > WORLD_WIDTH
+            or self.rect.top < 0 or self.rect.bottom > WORLD_HEIGHT):
+            self.kill()
+            return
+        if pygame.sprite.spritecollideany(self, walls_group):
+            self.kill()
+
+class Player(pygame.sprite.Sprite):
+    def __init__(self, x, y):
+        super().__init__()
+        self.pos = Vector2(x, y)
+        self.base_image = pygame.Surface((40, 56), pygame.SRCALPHA)
+        self._build_look(self.base_image)
+        self.image = self.base_image.copy()
+        self.rect = self.image.get_rect(center=self.pos)
+
+        self.speed = PLAYER_SPEED
+        self.vel = Vector2(0, 0)
+        self.hp = 180
+        self.max_hp = 180
+        self.xp = 0
+        self.level = 1
+        self.score = 0
+
+        self.last_shot = -999
+        self.last_melee = -999
+        self.hit_cooldown = 0.7
+        self.last_hit_time = -999
+
+    def _build_look(self, surf):
+        surf.fill((0, 0, 0, 0))
+        shadow = pygame.Surface((40, 56), pygame.SRCALPHA)
+        pygame.draw.ellipse(shadow, (0, 0, 0, 80), (0, 36, 40, 16))
+        surf.blit(shadow, (0, 0))
+        body = pygame.Surface((36, 40), pygame.SRCALPHA)
+        pygame.draw.rect(body, (18, 20, 28), (0, 8, 36, 32), border_radius=8)
+        pygame.draw.rect(body, (70, 90, 120), (6, 4, 24, 8), border_radius=4)
+        surf.blit(body, (2, 8))
+        pygame.draw.polygon(surf, (40, 6, 6), [(20, 10), (4, 28), (36, 28)])
+        blade = pygame.Surface((6, 34), pygame.SRCALPHA)
+        pygame.draw.rect(blade, (180, 240, 255), (2, 0, 2, 28))
+        pygame.draw.polygon(blade, (200, 255, 255), [(0, 28), (6, 28), (3, 34)])
+        surf.blit(blade, (30, 6))
+
+    def update(self, dt, keys, mouse_pos_world, bullets_group, walls_group, current_time):
+        move = Vector2(0, 0)
+        if keys[pygame.K_w] or keys[pygame.K_UP]:
+            move.y = -1
+        if keys[pygame.K_s] or keys[pygame.K_DOWN]:
+            move.y = 1
+        if keys[pygame.K_a] or keys[pygame.K_LEFT]:
+            move.x = -1
+        if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
+            move.x = 1
+        if move.length_squared() > 0:
+            move = move.normalize()
+        self.vel = move * self.speed
+
+        self._move_and_collide(self.vel.x * dt, self.vel.y * dt, walls_group)
+
+        m_pressed = pygame.mouse.get_pressed()
+        if m_pressed[0] and (current_time - self.last_shot >= SHOOT_COOLDOWN):
+            self.shoot(mouse_pos_world, bullets_group)
+            self.last_shot = current_time
+
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+
+        self._apply_glow(mouse_pos_world)
+
+    def _apply_glow(self, mouse_world):
+        direction = Vector2(mouse_world) - self.pos
+        angle = 0
+        if direction.length_squared() > 0:
+            angle = math.degrees(math.atan2(-direction.y, direction.x))
+        self.image = self.base_image.copy()
+        aura = pygame.Surface((80, 80), pygame.SRCALPHA)
+        pygame.draw.circle(aura, (100, 160, 220, 90), (40, 40), 34)
+        self.image.blit(aura, (-20, -12), special_flags=pygame.BLEND_RGBA_ADD)
+        shine = pygame.Surface((40, 60), pygame.SRCALPHA)
+        pygame.draw.rect(shine, (220, 250, 255, 90), (26, 6, 6, 34))
+        self.image.blit(shine, (0, 0), special_flags=pygame.BLEND_RGBA_ADD)
+
+    def _move_and_collide(self, dx, dy, walls_group):
+        if dx != 0:
+            self.pos.x += dx
+            self.rect.centerx = round(self.pos.x)
+            hit = pygame.sprite.spritecollideany(self, walls_group)
+            if hit:
+                if dx > 0:
+                    self.rect.right = hit.rect.left
+                else:
+                    self.rect.left = hit.rect.right
+                self.pos.x = self.rect.centerx
+        if dy != 0:
+            self.pos.y += dy
+            self.rect.centery = round(self.pos.y)
+            hit = pygame.sprite.spritecollideany(self, walls_group)
+            if hit:
+                if dy > 0:
+                    self.rect.bottom = hit.rect.top
+                else:
+                    self.rect.top = hit.rect.bottom
+                self.pos.y = self.rect.centery
+
+    def shoot(self, target_world_pos, bullets_group):
+        dir = Vector2(target_world_pos) - self.pos
+        if dir.length_squared() == 0:
+            dir = Vector2(1, 0)
+        b = Bullet(self.pos, dir, BULLET_SPEED, owner=self, damage=30, color=(240, 220, 160))
+        bullets_group.add(b)
+
+    def melee(self, enemies_group, current_time):
+        if current_time - self.last_melee < MELEE_COOLDOWN:
+            return
+        self.last_melee = current_time
+        for e in enemies_group:
+            dist = Vector2(e.rect.center).distance_to(self.pos)
+            radius = MELEE_RANGE + max(e.rect.width, e.rect.height) / 2
+            if dist <= radius:
+                e.take_damage(48 + self.level * 6)
+
+    def add_xp(self, amount):
+        self.xp += amount
+        needed = 100 + (self.level - 1) * 50
+        while self.xp >= needed:
+            self.xp -= needed
+            self.level += 1
+            self.max_hp += 24
+            self.hp = self.max_hp
+            needed = 100 + (self.level - 1) * 50
+
+class Enemy(pygame.sprite.Sprite):
+    def __init__(self, x, y, hp=60, speed=120, damage=15, color=(160, 20, 20), size=(30, 34)):
+        super().__init__()
+        self.pos = Vector2(x, y)
+        self.hp = hp
+        self.max_hp = hp
+        self.speed = speed
+        self.damage = damage
+        self.image = pygame.Surface(size, pygame.SRCALPHA)
+        pygame.draw.rect(self.image, color, self.image.get_rect(), border_radius=6)
+        self.rect = self.image.get_rect(center=self.pos)
+        self.aggro_range = 600
+        self.last_hit_time = -999
+    def update(self, dt, walls_group, player, bullets_group, enemies_group, current_time):
+        to_player = Vector2(player.pos) - self.pos
+        if to_player.length_squared() <= self.aggro_range * self.aggro_range:
+            if to_player.length_squared() > 1:
+                dir = to_player.normalize()
+                self._move_and_collide(dir.x * self.speed * dt, dir.y * self.speed * dt, walls_group)
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+
+    def _move_and_collide(self, dx, dy, walls_group):
+        if dx != 0:
+            self.pos.x += dx
+            self.rect.centerx = round(self.pos.x)
+            hit = pygame.sprite.spritecollideany(self, walls_group)
+            if hit:
+                if dx > 0:
+                    self.rect.right = hit.rect.left
+                else:
+                    self.rect.left = hit.rect.right
+                self.pos.x = self.rect.centerx
+        if dy != 0:
+            self.pos.y += dy
+            self.rect.centery = round(self.pos.y)
+            hit = pygame.sprite.spritecollideany(self, walls_group)
+            if hit:
+                if dy > 0:
+                    self.rect.bottom = hit.rect.top
+                else:
+                    self.rect.top = hit.rect.bottom
+                self.pos.y = self.rect.centery
+    def take_damage(self, amount):
+        self.hp -= amount
+        if self.hp <= 0:
+            self.kill()
+class Slime(Enemy):
+    def __init__(self, x, y, wave=1):
+        hp = int(40 + wave * 10)
+        speed = 80 + wave * 2
+        color = (60, 180, 90)
+        super().__init__(x, y, hp=hp, speed=speed, damage=8 + wave, color=color, size=(28, 26))
+
+class Bat(Enemy):
+    def __init__(self, x, y, wave=1):
+        hp = int(30 + wave * 8)
+        speed = 170 + wave * 6
+        color = (120, 80, 200)
+        super().__init__(x, y, hp=hp, speed=speed, damage=6 + wave, color=color, size=(22, 18))
+class Orc(Enemy):
+    def __init__(self, x, y, wave=1):
+        hp = int(110 + wave * 30)
+        speed = 110 + wave * 3
+        color = (120, 60, 40)
+        super().__init__(x, y, hp=hp, speed=speed, damage=18 + wave * 2, color=color, size=(36, 44))
+        self.melee_cooldown = 0.9
+    def update(self, dt, walls_group, player, bullets_group, enemies_group, current_time):
+        super().update(dt, walls_group, player, bullets_group, enemies_group, current_time)
+        if self.rect.colliderect(player.rect):
+            if current_time - self.last_hit_time > self.melee_cooldown:
+                player.hp -= self.damage
+                self.last_hit_time = current_time
+class Wizard(Enemy):
+    def __init__(self, x, y, wave=1):
+        hp = int(60 + wave * 18)
+        speed = 90 + wave * 2
+        color = (200, 120, 220)
+        super().__init__(x, y, hp=hp, speed=speed, damage=12 + wave * 2, color=color, size=(28, 40))
+        self.fire_cooldown = max(1.2 - wave * 0.05, 0.45)
+        self.last_fire = -999
+
+    def update(self, dt, walls_group, player, bullets_group, enemies_group, current_time):
+        to_player = Vector2(player.pos) - self.pos
+        dist = to_player.length()
+        if dist < 220:
+            if dist > 1:
+                dir = -to_player.normalize()
+                self._move_and_collide(dir.x * self.speed * dt, dir.y * self.speed * dt, walls_group)
+        else:
+            if dist > 1:
+                dir = to_player.normalize()
+                self._move_and_collide(dir.x * (self.speed * 0.6) * dt,
+                                       dir.y * (self.speed * 0.6) * dt,
+                                       walls_group)
+        if (current_time - self.last_fire >= self.fire_cooldown
+            and dist <= self.aggro_range):
+            b = Bullet(self.pos, to_player, 320 + (self.speed) * 2,
+                       owner=self, damage=self.damage, color=(200, 150, 255))
+            bullets_group.add(b)
+            self.last_fire = current_time
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+
+class HealthPack(pygame.sprite.Sprite):
+    def __init__(self, x, y, amount=50):
+        super().__init__()
+        self.amount = amount
+        self.image = pygame.Surface((24, 28), pygame.SRCALPHA)
+        pygame.draw.rect(self.image, (220, 40, 40), (0, 0, 24, 28), border_radius=4)
+        pygame.draw.rect(self.image, WHITE, (6, 6, 12, 4))
+        pygame.draw.rect(self.image, WHITE, (10, 4, 4, 16))
+        self.rect = self.image.get_rect(center=(x, y))
+def generate_map(seed=None):
+    random.seed(seed)
+    walls = pygame.sprite.Group()
+    items = pygame.sprite.Group()
+    corrupted_tiles = set()
+    for _ in range(260):
+        w = random.randint(1, 3)
+        h = random.randint(1, 3)
+        tx = random.randint(0, MAP_TILES_X - w)
+        ty = random.randint(0, MAP_TILES_Y - h)
+        for i in range(w):
+            for j in range(h):
+                x = (tx + i) * TILE_SIZE
+                y = (ty + j) * TILE_SIZE
+                # avoid too close to center
+                if abs(x - WORLD_WIDTH / 2) < TILE_SIZE * 4 and abs(y - WORLD_HEIGHT / 2) < TILE_SIZE * 4:
+                    continue
+                corrupted = random.random() < 0.18
+                if corrupted:
+                    corrupted_tiles.add((tx + i, ty + j))
+                walls.add(Wall(x, y, corrupted=corrupted))
+    for _ in range(10):
+        bx = random.randint(0, MAP_TILES_X - 8)
+        by = random.randint(0, MAP_TILES_Y - 8)
+        bw = random.randint(4, 8)
+        bh = random.randint(3, 6)
+        for i in range(bw):
+            for j in range(bh):
+                x = (bx + i) * TILE_SIZE
+                y = (by + j) * TILE_SIZE
+                if abs(x - WORLD_WIDTH / 2) < TILE_SIZE * 6 and abs(y - WORLD_HEIGHT / 2) < TILE_SIZE * 6:
+                    continue
+                if random.random() < 0.85:
+                    corrupted = random.random() < 0.25
+                    if corrupted:
+                        corrupted_tiles.add((bx + i, by + j))
+                    walls.add(Wall(x, y, corrupted=corrupted))
+    for _ in range(20):
+        x = random.randint(64, WORLD_WIDTH - 64)
+        y = random.randint(64, WORLD_HEIGHT - 64)
+        items.add(HealthPack(x, y, amount=random.choice([30, 50, 80])))
+    return walls, items, corrupted_tiles
+class Spawner:
+    def __init__(self):
+        self.last_spawn = 0.0
+        self.spawn_interval = SPAWN_INTERVAL
+        self.elapsed = 0.0
+        self.wave = 1
+        self.wave_start_time = 0.0
+    def update(self, dt, current_time, enemies_group, walls_group, player):
+        self.elapsed += dt
+        if current_time - self.wave_start_time >= WAVE_LENGTH:
+            self.wave += 1
+            self.wave_start_time = current_time
+            self.spawn_interval = max(0.45, SPAWN_INTERVAL - 0.12 * (self.wave - 1))
+
+        if current_time - self.last_spawn >= self.spawn_interval:
+            self.last_spawn = current_time
+            # attempt spawn
+            for attempt in range(12):
+                side = random.choice(['top', 'bottom', 'left', 'right'])
+                if side == 'top':
+                    x = random.randint(32, WORLD_WIDTH - 32)
+                    y = random.randint(16, 160)
+                elif side == 'bottom':
+                    x = random.randint(32, WORLD_WIDTH - 32)
+                    y = random.randint(WORLD_HEIGHT - 160, WORLD_HEIGHT - 16)
+                elif side == 'left':
+                    x = random.randint(16, 160)
+                    y = random.randint(32, WORLD_HEIGHT - 32)
+                else:
+                    x = random.randint(WORLD_WIDTH - 160, WORLD_WIDTH - 16)
+                    y = random.randint(32, WORLD_HEIGHT - 32)
+
+                if Vector2(x, y).distance_to(player.pos) < 220:
+                    continue
+                test_rect = pygame.Rect(x - 16, y - 16, 32, 32)
+                coll = False
+                for w in walls_group:
+                    if w.rect.colliderect(test_rect):
+                        coll = True
+                        break
+                if coll:
+                    continue
+
+                roll = random.random()
+                if roll < 0.45:
+                    e = Slime(x, y, wave=self.wave)
+                elif roll < 0.7:
+                    e = Bat(x, y, wave=self.wave)
+                elif roll < 0.9:
+                    e = Orc(x, y, wave=self.wave)
+                else:
+                    e = Wizard(x, y, wave=self.wave)
+
+                enemies_group.add(e)
+                break
+def main():
+    pygame.init()
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+    pygame.display.set_caption("Monster Slayer - Spooky Edition")
+    clock = pygame.time.Clock()
+    walls_group, items_group, corrupted_tiles = generate_map(seed=random.randint(0, 100000))
+    enemies_group = pygame.sprite.Group()
+    bullets_group = pygame.sprite.Group()
+    all_sprites = pygame.sprite.Group()
+    player = Player(WORLD_WIDTH // 2, WORLD_HEIGHT // 2)
+    all_sprites.add(player)
+    camera = Camera(WORLD_WIDTH, WORLD_HEIGHT, SCREEN_WIDTH, SCREEN_HEIGHT)
+    spawner = Spawner()
+    start_time = pygame.time.get_ticks() / 1000.0
+    running = True
+    paused = False
+    grass = pygame.Surface((TILE_SIZE, TILE_SIZE))
+    grass.fill((18, 60, 28))
+    pygame.draw.rect(grass, (16, 48, 22), (0, TILE_SIZE - 8, TILE_SIZE, 8))
+
+    corrupted_patch = pygame.Surface((TILE_SIZE, TILE_SIZE))
+    corrupted_patch.fill((28, 6, 6))
+    for _ in range(4):
+        pygame.draw.line(corrupted_patch, (80, 18, 18),
+                         (random.randint(4, TILE_SIZE-4), random.randint(4, TILE_SIZE-4)),
+                         (random.randint(4, TILE_SIZE-4), random.randint(4, TILE_SIZE-4)), 2)
+    fog_overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+    while running:
+        dt = clock.tick(FPS) / 1000.0
+        current_time = pygame.time.get_ticks() / 1000.0 - start_time
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    paused = not paused
+                if event.key == pygame.K_e:
+                    player.melee(enemies_group, current_time)
+            elif event.type == pygame.MOUSEBUTTONDOWN:
+                if event.button == 3:
+                    collided = pygame.sprite.spritecollide(player, items_group, dokill=True)
+                    for item in collided:
+                        player.hp = min(player.max_hp, player.hp + item.amount)
+        if paused:
+            screen.fill(BLACK)
+            draw_text(screen, "PAUSED - Press ESC to resume", 36, SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2, color=WHITE, center=True)
+            pygame.display.flip()
+            continue
+        keys = pygame.key.get_pressed()
+        mouse_screen = Vector2(pygame.mouse.get_pos())
+        mouse_world = camera.screen_to_world(mouse_screen)
+        player.update(dt, keys, mouse_world, bullets_group, walls_group, current_time)
+        spawner.update(dt, current_time, enemies_group, walls_group, player)
+        bullets_group.update(dt, walls_group)
+        enemies_group.update(dt, walls_group, player, bullets_group, enemies_group, current_time)
+        for b in list(bullets_group):
+            if b.owner is player:
+                hit = pygame.sprite.spritecollideany(b, enemies_group)
+                if hit:
+                    hit.take_damage(b.damage)
+                    if not hit.alive():
+                        player.add_xp(18 + spawner.wave * 4)
+                        player.score += 10 + spawner.wave * 5
+                    b.kill()
+            else:
+                if b.rect.colliderect(player.rect):
+                    if current_time - player.last_hit_time > player.hit_cooldown:
+                        player.hp -= b.damage
+                        player.last_hit_time = current_time
+                    b.kill()
+        for e in enemies_group:
+            if e.rect.colliderect(player.rect):
+                cooldown = getattr(e, 'melee_cooldown', 0.8)
+                if current_time - e.last_hit_time > cooldown:
+                    dmg = int(e.damage * (1 + (spawner.wave - 1) * 0.08))
+                    if current_time - player.last_hit_time > player.hit_cooldown:
+                        player.hp -= dmg
+                        player.last_hit_time = current_time
+                    e.last_hit_time = current_time
+        pickups = pygame.sprite.spritecollide(player, items_group, dokill=True)
+        for p in pickups:
+            player.hp = min(player.max_hp, player.hp + p.amount)
+        for e in list(enemies_group):
+            if e.hp <= 0 or not e.alive():
+                player.add_xp(10 + spawner.wave * 3)
+                player.score += 8 + spawner.wave * 4
+                e.kill()
+        player.hp = max(player.hp, 0)
+        camera.update(player.rect)
+        screen.fill((8, 8, 12))
+
+        start_tx = camera.rect.left // TILE_SIZE
+        end_tx = (camera.rect.right // TILE_SIZE) + 1
+        start_ty = camera.rect.top // TILE_SIZE
+        end_ty = (camera.rect.bottom // TILE_SIZE) + 1
+        for tx in range(start_tx, end_tx):
+            for ty in range(start_ty, end_ty):
+                if 0 <= tx < MAP_TILES_X and 0 <= ty < MAP_TILES_Y:
+                    sx = tx * TILE_SIZE - camera.rect.left
+                    sy = ty * TILE_SIZE - camera.rect.top
+                    if (tx, ty) in corrupted_tiles and random.random() < 0.85:
+                        screen.blit(corrupted_patch, (sx, sy))
+                    else:
+                        screen.blit(grass, (sx, sy))
+        for w in walls_group:
+            screen.blit(w.image, camera.apply(w.rect))
+        for it in items_group:
+            screen.blit(it.image, camera.apply(it.rect))
+
+        for e in enemies_group:
+            esurf = e.image.copy()
+            if isinstance(e, Wizard):
+                glow = pygame.Surface((e.rect.width*2, e.rect.height*2), pygame.SRCALPHA)
+                pygame.draw.circle(glow, (180, 120, 220, 40),
+                                   (glow.get_width()//2, glow.get_height()//2),
+                                   max(glow.get_width(), glow.get_height())//2)
+                screen.blit(glow,
+                            (camera.apply(e.rect).x - e.rect.width//2,
+                             camera.apply(e.rect).y - e.rect.height//2),
+                            special_flags=pygame.BLEND_RGBA_ADD)
+            if isinstance(e, Bat):
+                wing = pygame.Surface((e.rect.width+8, e.rect.height+8), pygame.SRCALPHA)
+                pygame.draw.ellipse(wing, (100, 60, 160, 40), wing.get_rect())
+                screen.blit(wing, (camera.apply(e.rect).x - 4, camera.apply(e.rect).y - 4))
+            screen.blit(esurf, camera.apply(e.rect))
+            hp_pct = max(0, e.hp) / max(1, e.max_hp)
+            bar_w = e.rect.width
+            bar_h = 4
+            bar_surf = pygame.Surface((bar_w, bar_h))
+            bar_surf.fill((60, 60, 60))
+            inner = pygame.Surface((int(bar_w * hp_pct), bar_h))
+            inner.fill((180, 40, 40))
+            bar_surf.blit(inner, (0, 0))
+            screen.blit(bar_surf,
+                        (camera.apply(e.rect).x, camera.apply(e.rect).y - 8))
+        for b in bullets_group:
+            screen.blit(b.image, camera.apply(b.rect))
+        light_radius = 220 + min(50, spawner.wave * 6)
+        overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 210))
+        player_screen = (int(player.pos.x - camera.rect.left),
+                         int(player.pos.y - camera.rect.top))
+        pygame.draw.circle(overlay, (0, 0, 0, 0), player_screen, light_radius)
+        rim = pygame.Surface((light_radius*2, light_radius*2), pygame.SRCALPHA)
+        pygame.draw.circle(rim, (50, 80, 120, 40),
+                           (light_radius, light_radius), light_radius)
+        overlay.blit(rim,
+                     (player_screen[0] - light_radius, player_screen[1] - light_radius),
+                     special_flags=pygame.BLEND_RGBA_ADD)
+        screen.blit(overlay, (0, 0))
+        # aura behind player
+        aura_surf = pygame.Surface((160, 160), pygame.SRCALPHA)
+        for i, a in enumerate([18, 10, 6]):
+            pygame.draw.circle(aura_surf, (70, 120, 170, max(0, 60 - i*18)),
+                               (80, 80), 40 + i*20)
+        screen.blit(aura_surf,
+                    (player_screen[0] - 80, player_screen[1] - 80),
+                    special_flags=pygame.BLEND_RGBA_ADD)
+
+        screen.blit(player.image, camera.apply(player.rect))
+
+        # spooky fog haze
+        fog_overlay.fill((0, 0, 0, 0))
+        haze_alpha = min(160, 40 + spawner.wave * 6)
+        pygame.draw.rect(fog_overlay, (30, 8, 8, haze_alpha), fog_overlay.get_rect())
+        for i in range(6):
+            y = (i * 47 + int(current_time * 30)) % SCREEN_HEIGHT
+            pygame.draw.rect(fog_overlay, (30, 6, 8, 18),
+                             (0, y, SCREEN_WIDTH, 18))
+        screen.blit(fog_overlay, (0, 0), special_flags=pygame.BLEND_RGBA_ADD)
+        # HUD
+        hp_bar_w = 260
+        hp_bar_h = 18
+        hp_pct = player.hp / player.max_hp if player.max_hp else 0
+        hp_bg = pygame.Rect(12, 12, hp_bar_w, hp_bar_h)
+        pygame.draw.rect(screen, (20, 20, 20), hp_bg)
+        pygame.draw.rect(screen, (200, 40, 40), (12, 12, int(hp_bar_w * hp_pct), hp_bar_h))
+        pygame.draw.rect(screen, WHITE, hp_bg, 2)
+        draw_text(screen, f"HP: {int(player.hp)}/{player.max_hp}", 20, 18, 14)
+        xp_w = 200
+        xp_h = 10
+        xp_x = 12
+        xp_y = 12 + hp_bar_h + 8
+        draw_text(screen, f"Lvl {player.level}", 18, xp_x + xp_w + 12, xp_y - 2)
+        pygame.draw.rect(screen, (40, 40, 40), (xp_x, xp_y, xp_w, xp_h))
+        needed = 100 + (player.level - 1) * 50
+        xp_pct = player.xp / needed
+        pygame.draw.rect(screen, (100, 160, 240), (xp_x, xp_y, int(xp_w * xp_pct), xp_h))
+        pygame.draw.rect(screen, WHITE, (xp_x, xp_y, xp_w, xp_h), 1)
+
+        draw_text(screen, f"Wave: {spawner.wave}", 22, SCREEN_WIDTH - 160, 12)
+        draw_text(screen, f"Score: {player.score}", 22, SCREEN_WIDTH - 160, 38)
+
+        draw_text(screen, f"Enemies: {len(enemies_group)}  Bullets: {len(bullets_group)}",
+                  16, 12, SCREEN_HEIGHT - 24)
+        # Game over / respawn logic
+        if player.hp <= 0:
+            draw_text(screen, "YOU DIED - Press R to restart", 44,
+                      SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2 - 30, color=RED, center=True)
+            draw_text(screen, f"Final Score: {player.score}", 30,
+                      SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2 + 20, color=WHITE, center=True)
+            pygame.display.flip()
+            waiting = True
+            while waiting:
+                for ev in pygame.event.get():
+                    if ev.type == pygame.QUIT:
+                        pygame.quit()
+                        sys.exit()
+                    if ev.type == pygame.KEYDOWN:
+                        if ev.key == pygame.K_r:
+                            main()
+                            return
+                        if ev.key == pygame.K_ESCAPE:
+                            pygame.quit()
+                            sys.exit()
+                clock.tick(30)
+
+        pygame.display.flip()
+
+if __name__ == '__main__':
+    main()
